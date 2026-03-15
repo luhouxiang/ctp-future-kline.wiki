@@ -145,3 +145,140 @@
 - 前端继续显示 `DataTime`，不新增第三个显示时间字段。
 - 历史已落库数据本次不自动回灌，只修未来数据。
 - 原始 tick CSV 验证通过新增验证命令完成，不强行兼容到现有 replay CSV 格式。
+
+
+
+# Tick 输入链路统一重构计划
+
+## Summary
+把 tick 输入链路统一成“只传原始交易字段 + `ReceivedAt`”，不再在 tick 数据中存 `local_service_time` 和 `adjusted_tick_time`。
+
+整改后的固定语义：
+
+- `ReceivedAt` 是唯一保留的本地服务器接收时间。
+  - 实时行情：在进入处理链路时按当前逻辑使用 `time.Now()` 生成。
+  - 本地模拟/回放：直接使用 tick 数据中的 `ReceivedAt`。
+  - 这两个时间语义必须完全一致；回放里的 `ReceivedAt` 就是当时实时链路里的 `time.Now()`。
+- `adjusted_tick_time` 不再落盘、不再出现在 tick CSV、不再作为 replay payload 字段。
+- `local_service_time` 不再落盘、不再出现在 tick CSV、不再出现在内部 tick 结构中。
+- 1 分钟聚合所需的业务时间全部在 `mdSpi.processTick` 内根据 `trading_day/action_day/update_time/update_millisec` 现算。
+- replay 的事件排序与推进时间统一使用 `ReceivedAt`。
+- 旧格式 tick CSV 不兼容；本次只支持新格式。
+
+## Key Changes
+### 1. 收缩 tick 输入契约
+统一内部 tick 输入结构，只保留原始行情字段和 `ReceivedAt`。
+
+需要修改的契约：
+
+- `tickEvent`
+  - 删除 `LocalServiceTime`
+  - 删除 `AdjustedTickTime`
+  - 保留 `ReceivedAt`
+- `tickInputData`
+  - 删除 `LocalServiceTime`
+  - 删除 `AdjustedTickTime`
+  - 保留 `ReceivedAt`
+- 相关注释、导出类型、测试辅助都同步更新，避免继续出现“录制时预计算业务时间”的语义。
+
+实现要求：
+
+- `OnRtnDepthMarketData` 进入实时链路时，直接把当前本地时间写入 `ReceivedAt`
+- `ProcessReplayTick` 直接使用传入的 `ev.ReceivedAt`
+- `processTick` 只从 `ReceivedAt` 取得接收时间
+  - 实时链路若未显式传入，继续按当前逻辑兜底 `time.Now()`
+  - replay 链路不再做任何 `ReceivedAt` 回退或替换
+- `adjustedTickTime` 始终在 `resolveTickTimes` / `parseTickTimesWithMillis` 里计算，不允许由外部注入
+
+### 2. 重构 tick CSV 录制与回放格式
+把 tick CSV 变成只承载原始行情 + `received_at` 的新格式。
+
+新格式表头固定为：
+
+- `received_at`
+- `instrument_id`
+- `exchange_id`
+- `trading_day`
+- `action_day`
+- `update_time`
+- `last_price`
+- `volume`
+- `open_interest`
+- `settlement_price`
+- `bid_price1`
+- `ask_price1`
+- `update_millisec`
+
+需要修改的行为：
+
+- [internal/trader/tick_csv_recorder.go](/e:/work/go/ctp-future-kline/internal/trader/tick_csv_recorder.go)
+  - 删除 `adjusted_tick_time` 列
+  - 删除 `local_service_time` 列
+  - 只写新格式 CSV
+- [internal/replay/tick_csv.go](/e:/work/go/ctp-future-kline/internal/replay/tick_csv.go)
+  - `tickPayload` 删除 `LocalServiceTime` 和 `AdjustedTickTime`
+  - `parseTickCSVRecord` 只解析新格式
+  - 不再兼容旧 CSV 的附加列
+  - `OccurredAt` / `ProducedAt` / `tickCSVEvent.Time` 全部使用 `payload.ReceivedAt`
+- replay 读取时不再依赖 `adjusted_tick_time` 做排序或推进
+
+### 3. 统一业务时间计算入口
+把“业务时间修正”和“标签分钟/AdjustedTime 计算”完全收敛到 `mdSpi` 聚合入口。
+
+要求：
+
+- `processTick` 中调用 `resolveTickTimes(...)` 时，输入只来自：
+  - `trading_day`
+  - `action_day`
+  - `update_time`
+  - `update_millisec`
+  - 品种会话配置
+  - 交易日历
+- `resolveTickTimes` 不再保留“如果传了 `AdjustedTickTime` 就走回放特例”的分支
+- replay 与实时路径必须走完全相同的时间推导代码
+- 漂移检测继续比较：
+  - `ReceivedAt`
+  - 内部现算出来的 `adjustedTickTime`
+- `onTick` 观察回调、日志字段、ReplaySink 日志都不再提及 `local_service_time` / `adjusted_tick_time`
+
+### 4. 同步修正测试、验证和文档
+所有依赖旧 tick 契约的测试与说明都要统一到新模型。
+
+需要覆盖：
+
+- `tests/internal/trader/md_spi_test.go`
+  - 构造 replay tick 时只传 `ReceivedAt`
+  - 不再传 `AdjustedTickTime`
+  - 断言聚合结果由系统内部现算
+- `tests/internal/replay/service_test.go`
+  - tick CSV 样本改成新表头与新列顺序
+  - 回放顺序断言按 `received_at`
+- README 或相关接口说明
+  - replay/tick CSV 格式说明改成新格式
+  - 明确说明：`adjusted_tick_time` 不再存储，而是在聚合时计算
+- 若 `cmd/validate_tick_bars` 需要消费录制出来的 tick CSV，则确认它能读取新格式；若它只读原始行情 CSV，则无需改契约，只补说明
+
+## Test Plan
+必须完成以下验证：
+
+- 结构与格式
+  - tick recorder 产出的 CSV 表头不再包含 `adjusted_tick_time` / `local_service_time`
+  - replay parser 对新格式可正常解析
+  - replay parser 对旧格式直接报格式错误，不做兼容
+- 处理链路一致性
+  - 实时路径和 replay 路径对同一组 tick 产出相同的 1m K 线
+  - `ReceivedAt` 作为 replay 推进时间时，事件顺序稳定
+- 时间计算
+  - `adjusted_tick_time` 不从外部输入读取，全部由 `resolveTickTimes` 内部计算
+  - 漂移检测仍然可用，且比较对象是 `ReceivedAt` vs 内部现算业务时间
+- 回归验证
+  - 现有 `DataTime` / `AdjustedTime` 标签分钟规则不被这次契约收缩破坏
+  - 用上传的 `e:\tick数据.csv` 再跑一遍验证命令，确认 1m 聚合结果不变
+
+## Assumptions
+- 不兼容旧 tick CSV；只支持新格式。
+- replay 的排序与推进时间统一使用 `ReceivedAt`。
+- `ReceivedAt` 是 tick 录制与回放中唯一保留的本地时间字段。
+- `adjusted_tick_time` 只允许作为聚合过程中的内部计算结果存在，不落盘、不入 CSV、不入 replay payload。
+- `local_service_time` 完全移除，不保留兼容字段。
+
